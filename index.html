@@ -358,3 +358,407 @@
     border: none;
     border-radius: 3px;
     padding: 8px 14px;
+    cursor: pointer;
+    transition: background .15s ease;
+  }
+
+  .add-row button:hover{ background: var(--accent-deep); }
+  .add-row button:disabled{ background: #c9c3b4; cursor: default; }
+
+  .footer-note{
+    text-align: center;
+    font-size: 11px;
+    color: var(--ink-soft);
+    margin-top: 18px;
+    letter-spacing: 0.02em;
+  }
+
+  :focus-visible{
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce){
+    *{ transition: none !important; }
+  }
+
+  @media (max-width: 400px){
+    .masthead h1{ font-size: 25px; }
+    .card{ padding: 22px 18px 16px; }
+  }
+</style>
+</head>
+<body>
+
+  <div class="sheet">
+    <div class="masthead">
+      <h1 id="pageTitle">오늘의 할 일</h1>
+      <button class="bell-btn" id="bellBtn"><span class="dot"></span><span id="bellLabel">알림 켜기</span></button>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="tabDaily" role="tab" aria-selected="true">일간</button>
+      <button class="tab" id="tabWeekly" role="tab" aria-selected="false">주간 업무</button>
+    </div>
+
+    <div class="nav-row">
+      <button class="nav-btn" id="prevBtn" aria-label="이전">‹</button>
+      <span class="nav-label" id="navLabel"></span>
+      <button class="nav-btn" id="nextBtn" aria-label="다음">›</button>
+    </div>
+
+    <div class="card">
+      <div class="tally" id="tally">불러오는 중…</div>
+      <ul class="list" id="list"></ul>
+      <div class="add-row">
+        <span class="plus">+</span>
+        <input type="text" id="newTask" placeholder="할 일을 적어보세요" maxlength="200" />
+        <input type="time" id="newTime" aria-label="알림 시간" />
+        <button id="addBtn">추가</button>
+      </div>
+    </div>
+
+    <div class="footer-note">날짜·주차별로 자동 저장됩니다 · 이 탭을 열어둔 동안 알림이 울려요</div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  const listEl = document.getElementById('list');
+  const tallyEl = document.getElementById('tally');
+  const input = document.getElementById('newTask');
+  const timeInput = document.getElementById('newTime');
+  const addBtn = document.getElementById('addBtn');
+  const pageTitle = document.getElementById('pageTitle');
+  const navLabel = document.getElementById('navLabel');
+  const prevBtn = document.getElementById('prevBtn');
+  const nextBtn = document.getElementById('nextBtn');
+  const tabDaily = document.getElementById('tabDaily');
+  const tabWeekly = document.getElementById('tabWeekly');
+  const bellBtn = document.getElementById('bellBtn');
+  const bellLabel = document.getElementById('bellLabel');
+  const toastEl = document.getElementById('toast');
+
+  const weekdays = ['일','월','화','수','목','금','토'];
+
+  let mode = 'daily';        // 'daily' | 'weekly'
+  let dayOffset = 0;         // days from today (daily mode)
+  let weekOffset = 0;        // weeks from this week (weekly mode)
+  let items = [];
+  let ready = false;
+  let loadToken = 0;         // guards against out-of-order async loads
+  let notifyOn = false;
+
+  function uid(){
+    return 't' + Date.now() + Math.random().toString(36).slice(2,7);
+  }
+
+  function pad(n){ return String(n).padStart(2, '0'); }
+
+  function dateKey(d){
+    return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+  }
+
+  function addDays(d, n){
+    const r = new Date(d);
+    r.setDate(r.getDate() + n);
+    return r;
+  }
+
+  // Monday-start week boundaries
+  function startOfWeek(d){
+    const r = new Date(d);
+    const day = (r.getDay() + 6) % 7; // 0 = Monday
+    r.setDate(r.getDate() - day);
+    r.setHours(0,0,0,0);
+    return r;
+  }
+
+  function isoWeekNumber(d){
+    const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+    const dayNum = (t.getUTCDay() + 6) % 7;
+    t.setUTCDate(t.getUTCDate() - dayNum + 3);
+    const firstThursday = new Date(Date.UTC(t.getUTCFullYear(), 0, 4));
+    const diff = (t - firstThursday) / 86400000;
+    return 1 + Math.round((diff - ((firstThursday.getUTCDay()+6)%7)) / 7);
+  }
+
+  function weekKey(weekStart){
+    return `${weekStart.getFullYear()}-W${pad(isoWeekNumber(weekStart))}`;
+  }
+
+  function currentDate(){
+    return addDays(new Date(), dayOffset);
+  }
+
+  function currentWeekStart(){
+    return addDays(startOfWeek(new Date()), weekOffset * 7);
+  }
+
+  function storageKeyFor(){
+    return mode === 'daily'
+      ? `todo:daily:${dateKey(currentDate())}`
+      : `todo:weekly:${weekKey(currentWeekStart())}`;
+  }
+
+  function updateChrome(){
+    if (mode === 'daily'){
+      const d = currentDate();
+      pageTitle.textContent = dayOffset === 0 ? '오늘의 할 일' : `${d.getMonth()+1}월 ${d.getDate()}일의 할 일`;
+      const todayTag = dayOffset === 0 ? '오늘 · ' : dayOffset === -1 ? '어제 · ' : dayOffset === 1 ? '내일 · ' : '';
+      navLabel.innerHTML = `${todayTag}<b>${d.getMonth()+1}월 ${d.getDate()}일</b> (${weekdays[d.getDay()]})`;
+    } else {
+      const start = currentWeekStart();
+      const end = addDays(start, 6);
+      const label = weekOffset === 0 ? '이번 주 · ' : weekOffset === -1 ? '지난 주 · ' : weekOffset === 1 ? '다음 주 · ' : '';
+      pageTitle.textContent = weekOffset === 0 ? '이번 주 업무' : `${start.getMonth()+1}월 ${start.getDate()}일 주 업무`;
+      navLabel.innerHTML = `${label}<b>${start.getMonth()+1}.${start.getDate()} ~ ${end.getMonth()+1}.${end.getDate()}</b> (${isoWeekNumber(start)}주차)`;
+    }
+  }
+
+  function formatTime12(hhmm){
+    const [h, m] = hhmm.split(':').map(Number);
+    const period = h < 12 ? '오전' : '오후';
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return `${period} ${h12}:${pad(m)}`;
+  }
+
+  function render(){
+    listEl.innerHTML = '';
+
+    if (!ready){
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '불러오는 중…';
+      listEl.appendChild(empty);
+    } else if (items.length === 0){
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = mode === 'daily'
+        ? '적어둔 일이 없어요. 아래에 하나 추가해보세요.'
+        : '이번 주 업무가 아직 없어요. 아래에 하나 추가해보세요.';
+      listEl.appendChild(empty);
+    } else {
+      const nowHM = `${pad(new Date().getHours())}:${pad(new Date().getMinutes())}`;
+
+      items.forEach(item => {
+        const li = document.createElement('li');
+        li.className = 'item' + (item.done ? ' done' : '');
+
+        const box = document.createElement('button');
+        box.className = 'box' + (item.done ? ' checked' : '');
+        box.setAttribute('aria-label', item.done ? '완료 취소' : '완료로 표시');
+        box.addEventListener('click', () => toggleItem(item.id));
+
+        const label = document.createElement('span');
+        label.className = 'label' + (item.done ? ' checked' : '');
+        label.textContent = item.text;
+
+        li.appendChild(box);
+        li.appendChild(label);
+
+        if (item.time){
+          const tag = document.createElement('span');
+          tag.className = 'time-tag' + (item.time < nowHM ? ' past' : '');
+          tag.textContent = formatTime12(item.time);
+          li.appendChild(tag);
+        }
+
+        const remove = document.createElement('button');
+        remove.className = 'remove';
+        remove.setAttribute('aria-label', '삭제');
+        remove.textContent = '✕';
+        remove.addEventListener('click', () => removeItem(item.id));
+        li.appendChild(remove);
+
+        listEl.appendChild(li);
+      });
+    }
+
+    const done = items.filter(i => i.done).length;
+    tallyEl.innerHTML = items.length
+      ? `총 <b>${items.length}</b>개 · 완료 <b>${done}</b>개`
+      : (mode === 'daily' ? '이 날은 목록이 비어있어요' : '이 주는 업무가 비어있어요');
+  }
+
+  async function save(){
+    try{
+      await window.storage.set(storageKeyFor(), JSON.stringify(items), false);
+    }catch(e){
+      console.error('저장 실패', e);
+    }
+  }
+
+  async function load(){
+    ready = false;
+    updateChrome();
+    render();
+    const token = ++loadToken;
+    const key = storageKeyFor();
+    try{
+      const res = await window.storage.get(key, false);
+      if (token !== loadToken) return; // a newer load started; ignore this result
+      items = res ? JSON.parse(res.value) : [];
+    }catch(e){
+      if (token !== loadToken) return;
+      items = [];
+    }
+    ready = true;
+    render();
+  }
+
+  function addItem(){
+    const text = input.value.trim();
+    if (!text) return;
+    const time = timeInput.value || null;
+    items.push({ id: uid(), text, done: false, time, notified: false });
+    items.sort((a, b) => (a.time || '99:99').localeCompare(b.time || '99:99'));
+    input.value = '';
+    timeInput.value = '';
+    render();
+    save();
+  }
+
+  function toggleItem(id){
+    const item = items.find(i => i.id === id);
+    if (item) item.done = !item.done;
+    render();
+    save();
+  }
+
+  function removeItem(id){
+    items = items.filter(i => i.id !== id);
+    render();
+    save();
+  }
+
+  function setMode(newMode){
+    if (mode === newMode) return;
+    mode = newMode;
+    tabDaily.classList.toggle('active', mode === 'daily');
+    tabDaily.setAttribute('aria-selected', mode === 'daily');
+    tabWeekly.classList.toggle('active', mode === 'weekly');
+    tabWeekly.setAttribute('aria-selected', mode === 'weekly');
+    input.placeholder = mode === 'daily' ? '할 일을 적어보세요' : '이번 주 업무를 적어보세요';
+    load();
+  }
+
+  addBtn.addEventListener('click', addItem);
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') addItem();
+  });
+  timeInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter') addItem();
+  });
+
+  prevBtn.addEventListener('click', () => {
+    if (mode === 'daily') dayOffset -= 1; else weekOffset -= 1;
+    load();
+  });
+
+  nextBtn.addEventListener('click', () => {
+    if (mode === 'daily') dayOffset += 1; else weekOffset += 1;
+    load();
+  });
+
+  tabDaily.addEventListener('click', () => setMode('daily'));
+  tabWeekly.addEventListener('click', () => setMode('weekly'));
+
+  // ---- Notifications ----
+
+  let toastTimer = null;
+  function showToast(text){
+    toastEl.innerHTML = text;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 6000);
+  }
+
+  function playChime(){
+    try{
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      [880, 1320].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.0001, ctx.currentTime + i * 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + i * 0.16 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + i * 0.16 + 0.3);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(ctx.currentTime + i * 0.16);
+        osc.stop(ctx.currentTime + i * 0.16 + 0.32);
+      });
+    }catch(e){ /* audio not available; ignore */ }
+  }
+
+  function fireReminder(item){
+    playChime();
+    const title = `⏰ ${formatTime12(item.time)} 할 일`;
+    const body = item.text;
+    if (window.Notification && Notification.permission === 'granted'){
+      try{ new Notification(title, { body }); }
+      catch(e){ showToast(`<b>${title}</b><br>${body}`); }
+    } else {
+      showToast(`<b>${title}</b><br>${body}`);
+    }
+  }
+
+  async function setNotify(on){
+    notifyOn = on;
+    bellBtn.classList.toggle('on', on);
+    bellLabel.textContent = on ? '알림 켜짐' : '알림 켜기';
+    try{ await window.storage.set('todo:notifyOn', on ? '1' : '0', false); }catch(e){}
+  }
+
+  bellBtn.addEventListener('click', async () => {
+    if (!notifyOn){
+      if (window.Notification && Notification.permission !== 'granted'){
+        try{ await Notification.requestPermission(); }catch(e){}
+      }
+      setNotify(true);
+      showToast('알림이 켜졌어요. 이 탭을 열어둔 동안 시간이 되면 알려드려요.');
+    } else {
+      setNotify(false);
+    }
+  });
+
+  function checkReminders(){
+    if (!notifyOn || !ready) return;
+    // Only fire for the period currently being viewed AND matching "now"
+    const isCurrentPeriod = (mode === 'daily' && dayOffset === 0) || (mode === 'weekly' && weekOffset === 0);
+    if (!isCurrentPeriod) return;
+
+    const now = new Date();
+    const nowHM = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    let changed = false;
+
+    items.forEach(item => {
+      if (item.time && !item.done && !item.notified && item.time <= nowHM){
+        fireReminder(item);
+        item.notified = true;
+        changed = true;
+      }
+    });
+
+    if (changed) save();
+  }
+
+  (async function initNotifyPref(){
+    try{
+      const res = await window.storage.get('todo:notifyOn', false);
+      if (res && res.value === '1' && window.Notification && Notification.permission === 'granted'){
+        setNotify(true);
+      }
+    }catch(e){}
+  })();
+
+  setInterval(checkReminders, 20000);
+
+  load();
+})();
+</script>
+
+</body>
+</html>
